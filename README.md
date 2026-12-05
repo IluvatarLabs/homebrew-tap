@@ -10,12 +10,15 @@ Requirements: macOS 13 (Ventura) or later on Apple silicon (`arm64`).
 brew install --cask iluvatarlabs/tap/blinddrop
 ```
 
-Or tap first and install:
+That one command trusts only this cask. Homebrew 6 and later load a cask from a non-official tap only after you trust it, so to tap first and install by the short name, trust the cask in between:
 
 ```sh
 brew tap iluvatarlabs/tap
+brew trust --cask iluvatarlabs/tap/blinddrop
 brew install --cask blinddrop
 ```
+
+The app is signed with Developer ID and notarized by Apple.
 
 ## Upgrade
 
