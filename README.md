@@ -40,7 +40,7 @@ Uninstalling removes `BlindDrop.app` only. This cask intentionally omits a `zap`
 
 1. Publish the signed, notarized `BlindDrop-darwin-arm64-<version>.zip` asset on [GitHub Releases](https://github.com/IluvatarLabs/blinddrop/releases).
 2. Replace `version` and `sha256` in `Casks/blinddrop.rb` with the release version (without leading `v`) and SHA-256 checksum from `SHA256SUMS.txt`.
-3. Validate locally before pushing:
+3. Validate locally before pushing (a push that changes `Casks/` also runs `.github/workflows/cask-check.yml`: audit, style, install, first open with Gatekeeper on, uninstall, on a GitHub-hosted Mac):
 
 ```sh
 ruby -c Casks/blinddrop.rb

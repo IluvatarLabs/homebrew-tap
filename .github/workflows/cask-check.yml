@@ -1,0 +1,342 @@
+name: Cask check
+
+# On a clean GitHub-hosted Apple-silicon Mac: install the cask the way a
+# stranger does, audit and style it, open the installed app once with
+# Gatekeeper on and record what macOS does, assess the direct download, then
+# uninstall. Screenshots and logs are uploaded as the `cask-check` artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["Casks/**"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CASK: iluvatarlabs/tap/blinddrop
+      APP: /Applications/BlindDrop.app
+    steps:
+      - name: Machine
+        run: |
+          OUT="$RUNNER_TEMP/cask-check"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          {
+            sw_vers
+            uname -m
+            sysctl -n hw.model machdep.cpu.brand_string || true
+            echo "spctl --status: $(spctl --status 2>&1)"
+            echo "csrutil status: $(csrutil status 2>&1)"
+            if ! spctl --status 2>&1 | grep -qx 'assessments enabled'; then
+              echo "Gatekeeper assessments were off on this runner; switching them on with spctl --global-enable."
+              sudo spctl --global-enable
+              echo "spctl --status: $(spctl --status 2>&1)"
+            fi
+          } 2>&1 | tee "$OUT/machine.txt"
+          spctl --status 2>&1 | grep -qx 'assessments enabled'
+          if ! csrutil status | grep -q 'status: enabled'; then
+            echo "::warning::System Integrity Protection is not enabled on this runner: $(csrutil status)"
+          fi
+
+      - name: Homebrew
+        run: |
+          brew update
+          {
+            brew --version
+            brew config
+            env | grep '^HOMEBREW_' | sort || true
+            echo "--- brew trust (before install)"
+            brew trust
+          } 2>&1 | tee "$OUT/homebrew.txt"
+          if brew tap | grep -qix 'iluvatarlabs/tap'; then
+            echo "::error::iluvatarlabs/tap is already tapped on this runner"
+            exit 1
+          fi
+
+      # Exactly the stranger's command: Homebrew taps the repository from GitHub
+      # and trusts only this cask. The check that follows proves the tapped casks
+      # are the ones in the commit that started this run.
+      - name: Install as a stranger does
+        id: install
+        run: |
+          brew install --cask "$CASK" 2>&1 | tee "$OUT/install.txt"
+          TAP="$(brew --repository iluvatarlabs/tap)"
+          {
+            echo "Tapped commit: $(git -C "$TAP" rev-parse HEAD)"
+            echo "Run commit:    $GITHUB_SHA"
+            brew list --cask --versions blinddrop
+            echo "--- brew trust (after install)"
+            brew trust
+            ls -ld "$APP"
+          } 2>&1 | tee -a "$OUT/install.txt"
+          if [ "$(git -C "$TAP" rev-parse HEAD:Casks)" != "$(git -C "$TAP" rev-parse "$GITHUB_SHA:Casks")" ]; then
+            echo "::error::The tapped casks differ from the casks in $GITHUB_SHA"
+            exit 1
+          fi
+
+      - name: brew audit and brew style
+        if: ${{ !cancelled() }}
+        env:
+          # The built-in Actions token, only to avoid GitHub API rate limits in the online audit.
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          echo "\$ brew audit --cask --strict --online $CASK" | tee "$OUT/audit.txt"
+          brew audit --cask --strict --online "$CASK" 2>&1 | tee -a "$OUT/audit.txt"
+          audit=${PIPESTATUS[0]}
+          echo "(exit status $audit)" | tee -a "$OUT/audit.txt"
+          echo "\$ brew style --cask $CASK" | tee "$OUT/style.txt"
+          brew style --cask "$CASK" 2>&1 | tee -a "$OUT/style.txt"
+          style=${PIPESTATUS[0]}
+          echo "(exit status $style)" | tee -a "$OUT/style.txt"
+          [ "$audit" -eq 0 ] && [ "$style" -eq 0 ]
+
+      - name: Installed app signature
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set +e
+          fail=0
+          check() { echo "\$ $*"; "$@"; local s=$?; [ "$s" -eq 0 ] || { echo "(exit status $s)"; fail=1; }; echo; }
+          {
+            check xattr -p com.apple.quarantine "$APP"
+            check codesign --verify --deep --strict --verbose=2 "$APP"
+            check spctl -a -t exec -vv "$APP"
+            check xcrun stapler validate "$APP"
+            if command -v syspolicy_check >/dev/null; then
+              check syspolicy_check distribution "$APP"
+            else
+              echo "syspolicy_check is not on this runner"
+            fi
+            echo "\$ codesign -dvvv $APP (selected lines)"
+            codesign -dvvv "$APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|Runtime Version|Notarization Ticket|CDHash)='
+            exit $fail
+          } 2>&1 | tee "$OUT/installed-app.txt"
+          exit "${PIPESTATUS[0]}"
+
+      - name: First open
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set +e
+          UI="$RUNNER_TEMP/ui.applescript"
+          # dump: list every window on screen with its controls and text.
+          # click-open: click the first button named exactly "Open".
+          cat > "$UI" <<'APPLESCRIPT'
+          on run argv
+            set mode to "dump"
+            if (count of argv) > 0 then set mode to item 1 of argv
+            set report to ""
+            tell application "System Events"
+              repeat with p in (every process)
+                set pname to ""
+                try
+                  set pname to (name of p) as text
+                end try
+                set wins to {}
+                try
+                  set wins to every window of p
+                end try
+                repeat with w in wins
+                  set wname to ""
+                  try
+                    set wname to (name of w) as text
+                  end try
+                  set report to report & "[" & pname & "] window: " & wname & linefeed
+                  if pname does not start with "BlindDrop" then
+                    set elems to {}
+                    try
+                      with timeout of 20 seconds
+                        set elems to entire contents of w
+                      end timeout
+                    end try
+                    repeat with e in elems
+                      set report to report & "    " & my describe(e) & linefeed
+                      if mode is "click-open" then
+                        try
+                          if (role of e) is "AXButton" and (name of e) is "Open" then
+                            click e
+                            return report & "CLICKED Open in " & pname & linefeed
+                          end if
+                        end try
+                      end if
+                    end repeat
+                  end if
+                end repeat
+              end repeat
+            end tell
+            if mode is "click-open" then return report & "NOT FOUND: no button named Open" & linefeed
+            return report
+          end run
+
+          on describe(e)
+            set r to ""
+            set n to ""
+            set v to ""
+            set d to ""
+            tell application "System Events"
+              try
+                set r to (role of e) as text
+              end try
+              try
+                set n to (name of e) as text
+              end try
+              try
+                set v to (value of e) as text
+              end try
+              try
+                set d to (description of e) as text
+              end try
+            end tell
+            return r & " name=" & n & " | value=" & v & " | desc=" & d
+          end describe
+          APPLESCRIPT
+
+          log="$OUT/first-open.txt"
+          say() { echo "$*" | tee -a "$log"; }
+          main_pids() { pgrep -f "^$APP/Contents/MacOS/BlindDrop( |\$)"; }
+          blocked='cannot be opened|could not verify|not opened|malware|damaged|Move to Trash|Open Anyway'
+
+          say "spctl --status: $(spctl --status 2>&1)"
+          say "csrutil status: $(csrutil status 2>&1)"
+          say "Quarantine attribute before opening: $(xattr -p com.apple.quarantine "$APP" 2>&1)"
+          start="$(date '+%Y-%m-%d %H:%M:%S')"
+          say "open $APP at $start (runner local time)"
+          open "$APP" >"$OUT/open-command.txt" 2>&1 &
+          open_pid=$!
+
+          # Wait up to two minutes for a dialog, or for the app to be running with no dialog.
+          state=nothing-appeared
+          running_polls=0
+          for i in $(seq 1 60); do
+            sleep 2
+            osascript "$UI" dump >"$OUT/ui-scan.txt" 2>&1
+            if grep -q 'AXButton name=Open |' "$OUT/ui-scan.txt"; then state=confirmation; break; fi
+            if grep -qiE "$blocked" "$OUT/ui-scan.txt"; then state=blocked; break; fi
+            if main_pids >/dev/null; then
+              running_polls=$((running_polls + 1))
+              if [ "$running_polls" -ge 8 ]; then state=running-without-confirmation; break; fi
+            fi
+          done
+          screencapture -x "$OUT/1-first-open.png"
+          cp "$OUT/ui-scan.txt" "$OUT/ui-at-first-open.txt"
+          say "After about $((i * 2)) s: $state"
+          say "--- windows on screen at that moment"
+          cat "$OUT/ui-at-first-open.txt" | tee -a "$log"
+
+          if [ "$state" = confirmation ]; then
+            osascript "$UI" click-open >"$OUT/click.txt" 2>&1
+            if grep -q '^CLICKED' "$OUT/click.txt"; then
+              say "$(grep '^CLICKED' "$OUT/click.txt")"
+              for _ in $(seq 1 30); do main_pids >/dev/null && break; sleep 2; done
+            else
+              say "Could not click Open:"; tail -5 "$OUT/click.txt" | tee -a "$log"
+              state=confirmation-not-dismissed
+            fi
+          fi
+
+          sleep 10
+          screencapture -x "$OUT/2-after-open.png"
+          osascript "$UI" dump >"$OUT/ui-after-open.txt" 2>&1
+          say "--- windows on screen after opening"
+          cat "$OUT/ui-after-open.txt" | tee -a "$log"
+          ps -axo pid,ppid,stat,etime,command | grep -F "$APP/" | grep -v grep >"$OUT/processes.txt"
+          say "--- BlindDrop processes"
+          cat "$OUT/processes.txt" | tee -a "$log"
+          main="$(main_pids | tr '\n' ' ')"
+          say "Main process running from $APP: ${main:-none}"
+          say "Quarantine attribute after opening: $(xattr -p com.apple.quarantine "$APP" 2>&1)"
+          if kill -0 "$open_pid" 2>/dev/null; then
+            say "open command still running"
+          else
+            wait "$open_pid"; say "open command exit status: $? ($(cat "$OUT/open-command.txt"))"
+          fi
+
+          log show --style syslog --start "$start" --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent" OR process == "XprotectService" OR subsystem BEGINSWITH "com.apple.syspolicy" OR (subsystem == "com.apple.launchservices" AND eventMessage CONTAINS[c] "quarantin")' >"$OUT/syspolicy-log.txt" 2>&1
+          grep -iE 'blinddrop|iluvatar|prompt' "$OUT/syspolicy-log.txt" >"$OUT/syspolicy-log-blinddrop.txt"
+          say "--- system policy log lines naming BlindDrop or a prompt (first 150)"
+          head -150 "$OUT/syspolicy-log-blinddrop.txt" | tee -a "$log"
+
+          if [ -n "$main" ] && [ "$state" = confirmation ]; then
+            say "RESULT: macOS showed a confirmation with an Open button, Open was clicked, and BlindDrop is running from $APP."
+          elif [ -n "$main" ] && [ "$state" = running-without-confirmation ]; then
+            say "RESULT: BlindDrop is running from $APP; no confirmation dialog appeared."
+            echo "::warning::BlindDrop opened without the expected confirmation dialog"
+          else
+            say "RESULT: NOT OPENED. Furthest state reached: $state; main process: ${main:-none}."
+            exit 1
+          fi
+
+      - name: Direct download
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          fail=0
+          check() { echo "\$ $*"; "$@"; local s=$?; [ "$s" -eq 0 ] || { echo "(exit status $s)"; fail=1; }; echo; }
+          D="$RUNNER_TEMP/direct"
+          mkdir -p "$D/unpacked"
+          {
+            json="$(brew info --json=v2 --cask "$CASK")"
+            url="$(jq -r '.casks[0].url' <<<"$json")"
+            expected="$(jq -r '.casks[0].sha256' <<<"$json")"
+            zip="$D/$(basename "$url")"
+            check curl -fsSL --retry 3 -o "$zip" "$url"
+            actual="$(shasum -a 256 "$zip" | cut -d' ' -f1)"
+            echo "SHA-256 in the cask: $expected"
+            echo "SHA-256 downloaded:  $actual"
+            if [ "$actual" = "$expected" ]; then echo "SHA-256 matches"; else echo "SHA-256 DOES NOT MATCH"; fail=1; fi
+            echo "Extended attributes on the downloaded zip (curl sets no quarantine): $(xattr "$zip" | tr '\n' ' ')"
+            check ditto -x -k "$zip" "$D/unpacked"
+            app="$D/unpacked/BlindDrop.app"
+            echo "Quarantine attribute on the unpacked app: $(xattr -p com.apple.quarantine "$app" 2>&1)"
+            check codesign --verify --deep --strict --verbose=2 "$app"
+            check spctl -a -t exec -vv "$app"
+            check xcrun stapler validate "$app"
+            if command -v syspolicy_check >/dev/null; then check syspolicy_check distribution "$app"; fi
+            codesign -dvvv "$app" 2>&1 | grep -E '^CDHash='
+            echo
+            echo "IMITATION OF A BROWSER DOWNLOAD: curl sets no quarantine attribute, so one is added by hand"
+            echo "in the form a browser writes. It only imitates a real browser download."
+            xattr -r -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$app"
+            check xattr -p com.apple.quarantine "$app"
+            check spctl -a -t exec -vv "$app"
+            if command -v syspolicy_check >/dev/null; then check syspolicy_check distribution "$app"; fi
+            exit $fail
+          } 2>&1 | tee "$OUT/direct-download.txt"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Quit and uninstall
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          {
+            pids="$(pgrep -f "^$APP/Contents/MacOS/BlindDrop( |\$)" | tr '\n' ' ')"
+            if [ -n "$pids" ]; then
+              echo "Quitting BlindDrop (SIGTERM to $pids)"
+              pkill -TERM -f "^$APP/Contents/MacOS/BlindDrop( |\$)"
+              for _ in $(seq 1 20); do pgrep -f "$APP/" >/dev/null || break; sleep 1; done
+            fi
+            echo "BlindDrop processes left: $(pgrep -fl "$APP/" || echo none)"
+            echo "\$ brew uninstall --cask blinddrop"
+            brew uninstall --cask blinddrop
+            echo "\$ ls -ld $APP"
+            ls -ld "$APP" || true
+            echo "\$ brew list --cask --versions blinddrop"
+            brew list --cask --versions blinddrop || true
+          } 2>&1 | tee "$OUT/uninstall.txt"
+          [ ! -e "$APP" ] && ! brew list --cask blinddrop >/dev/null 2>&1
+
+      - name: Upload screenshots and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cask-check
+          path: ${{ env.OUT }}
+          if-no-files-found: error
